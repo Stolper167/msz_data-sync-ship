@@ -1,0 +1,804 @@
+
+
+
+========== FILE: ./src/main/java/com/moonsail/sync/Application.java ==========
+
+package com.moonsail.sync;
+
+import org.mybatis.spring.annotation.MapperScan;
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.boot.autoconfigure.freemarker.FreeMarkerAutoConfiguration;
+import org.springframework.context.annotation.ComponentScan;
+import org.springframework.scheduling.annotation.EnableScheduling;
+import org.springframework.transaction.annotation.EnableTransactionManagement;
+
+@SpringBootApplication(exclude = {FreeMarkerAutoConfiguration.class})
+@EnableScheduling
+@MapperScan("com.moonsail.**.mapper")
+@ComponentScan("com.moonsail.**")
+@EnableTransactionManagement
+public class Application {
+    public static void main(String[] args) {
+        SpringApplication.run(Application.class, args);
+    }
+}
+
+
+
+========== FILE: ./src/main/java/com/moonsail/sync/binlog/BinlogPositionHandler.java ==========
+
+package com.moonsail.sync.binlog;
+
+import lombok.Data;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.stereotype.Component;
+
+@Slf4j
+@Component
+@RequiredArgsConstructor
+public class BinlogPositionHandler {
+
+    private final StringRedisTemplate redisTemplate;
+
+    private static final String BINLOG_POS_KEY = "sync:binlog:position";
+
+    public BinlogPosition getPosition() {
+        String filename = redisTemplate.opsForHash().get(BINLOG_POS_KEY, "filename") == null ? null :
+                (String) redisTemplate.opsForHash().get(BINLOG_POS_KEY, "filename");
+        String positionStr = redisTemplate.opsForHash().get(BINLOG_POS_KEY, "position") == null ? null :
+                (String) redisTemplate.opsForHash().get(BINLOG_POS_KEY, "position");
+
+        if (filename != null && positionStr != null) {
+            long position = Long.parseLong(positionStr);
+            log.info("从Redis加载Binlog位置: file={}, pos={}", filename, position);
+            return new BinlogPosition(filename, position);
+        }
+        return null;
+    }
+
+    public void savePosition(String filename, long position) {
+        redisTemplate.opsForHash().put(BINLOG_POS_KEY, "filename", filename);
+        redisTemplate.opsForHash().put(BINLOG_POS_KEY, "position", String.valueOf(position));
+    }
+
+    @Data
+    public static class BinlogPosition {
+        private final String filename;
+        private final long position;
+    }
+}
+
+
+========== FILE: ./src/main/java/com/moonsail/sync/binlog/BinlogService.java ==========
+
+package com.moonsail.sync.binlog;
+
+import com.github.shyiko.mysql.binlog.BinaryLogClient;
+import com.github.shyiko.mysql.binlog.event.*;
+import com.github.shyiko.mysql.binlog.event.deserialization.EventDeserializer;
+import jakarta.annotation.PostConstruct;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.stereotype.Service;
+
+import java.io.IOException;
+import java.io.Serializable;
+import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
+
+@Slf4j
+@Service
+public class BinlogService {
+
+    @Value("${spring.datasource.dynamic.datasource.master.url}")
+    private String dbUrl;
+    @Value("${spring.datasource.dynamic.datasource.master.username}")
+    private String dbUser;
+    @Value("${spring.datasource.dynamic.datasource.master.password}")
+    private String dbPassword;
+
+    private final BinlogPositionHandler positionHandler;
+
+    private final Map<Long, String> tableMap = new ConcurrentHashMap<>();
+
+    public BinlogService(BinlogPositionHandler positionHandler) {
+        this.positionHandler = positionHandler;
+    }
+
+    @PostConstruct
+    public void start() {
+        // 单独线程启动，避免阻塞主线程
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        executor.submit(this::runBinlogClient);
+    }
+
+    public void runBinlogClient() {
+        // 解析 URL 获取 host 和 port
+        String cleanUrl = dbUrl.substring(13);
+        String host = cleanUrl.split(":")[0];
+        int port = Integer.parseInt(cleanUrl.split(":")[1].split("/")[0]);
+
+        BinaryLogClient client = new BinaryLogClient(host, port, dbUser, dbPassword);
+
+        // 关键配置：让反序列化器兼容各种数据类型
+        EventDeserializer eventDeserializer = new EventDeserializer();
+        eventDeserializer.setCompatibilityMode(
+                EventDeserializer.CompatibilityMode.DATE_AND_TIME_AS_LONG,
+                EventDeserializer.CompatibilityMode.CHAR_AND_BINARY_AS_BYTE_ARRAY
+        );
+        client.setEventDeserializer(eventDeserializer);
+
+        // 设置 ServerId，必须唯一
+        client.setServerId(1001);
+
+        // 注册事件监听器
+        client.registerEventListener(event -> {
+            EventData data = event.getData();
+            EventHeaderV4 header = event.getHeader();
+
+            // 1. 处理 TABLE_MAP 事件 (建立 ID 到 表名 的映射)
+            // MySQL Binlog 中，RowData 之前通常紧跟 TableMapEvent
+            if (data instanceof TableMapEventData) {
+                TableMapEventData tableData = (TableMapEventData) data;
+                tableMap.put(tableData.getTableId(), tableData.getDatabase() + "." + tableData.getTable());
+            }
+
+            // 2. 处理数据变更事件 (INSERT / UPDATE / DELETE)
+            if (EventType.isRowMutation(header.getEventType())) {
+                handleRowEvent(header, data);
+                // 3. 处理完后保存位点 (同步保存，保证不丢数据)
+                positionHandler.savePosition(client.getBinlogFilename(), client.getBinlogPosition());
+            }
+        });
+
+        // 注册生命周期监听器
+        client.registerLifecycleListener(new BinaryLogClient.LifecycleListener() {
+            @Override
+            public void onConnect(BinaryLogClient client) {
+                log.info("Binlog Client 已连接");
+            }
+
+            @Override
+            public void onCommunicationFailure(BinaryLogClient client, Exception ex) {
+                log.error("Binlog 通信失败，准备重连...", ex);
+            }
+
+            @Override
+            public void onEventDeserializationFailure(BinaryLogClient client, Exception ex) {
+                log.error("Binlog 反序列化失败", ex);
+            }
+
+            @Override
+            public void onDisconnect(BinaryLogClient client) {
+                log.info("Binlog Client 已断开");
+            }
+        });
+
+        // 循环重试逻辑
+        while (true) {
+            try {
+                // 读取断点
+                BinlogPositionHandler.BinlogPosition pos = positionHandler.getPosition();
+                if (pos != null) {
+                    client.setBinlogFilename(pos.getFilename());
+                    client.setBinlogPosition(pos.getPosition());
+                }
+
+                client.connect(); // 阻塞方法
+            } catch (IOException e) {
+                log.error("Binlog 连接异常", e);
+                try {
+                    TimeUnit.SECONDS.sleep(5); // 失败后休眠5秒重试
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        }
+    }
+
+    private void handleRowEvent(EventHeaderV4 header, EventData data) {
+        EventType type = header.getEventType();
+        long tableId = -1;
+        String operation = "";
+        String sql = "";
+
+        // 根据具体事件类型强转，获取 tableId 和 数据
+        if (EventType.isWrite(type)) {
+            WriteRowsEventData writeData = (WriteRowsEventData) data;
+            tableId = writeData.getTableId();
+            operation = "INSERT";
+            sql = generateInsertSql(writeData.getRows());
+
+        } else if (EventType.isUpdate(type)) {
+            UpdateRowsEventData updateData = (UpdateRowsEventData) data;
+            tableId = updateData.getTableId();
+            operation = "UPDATE";
+            sql = generateUpdateSql(updateData.getRows());
+
+        } else if (EventType.isDelete(type)) {
+            DeleteRowsEventData deleteData = (DeleteRowsEventData) data;
+            tableId = deleteData.getTableId();
+            operation = "DELETE";
+            sql = generateDeleteSql(deleteData.getRows());
+        }
+
+        // 获取表名
+        String dbTableName = tableMap.getOrDefault(tableId, "UnknownDB.UnknownTable");
+        String dbName = dbTableName.contains(".") ? dbTableName.split("\\.")[0] : "Unknown";
+
+        // 打印结果
+        log.info("检测到变更 -> 数据库: [{}], 表: [{}], 类型: [{}], SQL(拟态): [{}]",
+                dbName, dbTableName, operation, sql);
+    }
+
+    // --- SQL 生成逻辑 ---
+
+    private String generateInsertSql(List<Serializable[]> rows) {
+        StringBuilder sb = new StringBuilder();
+        for (Serializable[] row : rows) {
+            sb.append("INSERT INTO TABLE VALUES (")
+                    .append(formatRow(row)) // 使用自定义格式化
+                    .append("); ");
+        }
+        return sb.toString();
+    }
+
+    private String generateUpdateSql(List<Map.Entry<Serializable[], Serializable[]>> rows) {
+        StringBuilder sb = new StringBuilder();
+        for (Map.Entry<Serializable[], Serializable[]> row : rows) {
+            sb.append("UPDATE TABLE SET ")
+                    .append(formatRow(row.getValue())) // 新值
+                    .append(" WHERE OLD_VALS=")
+                    .append(formatRow(row.getKey()))   // 旧值
+                    .append("; ");
+        }
+        return sb.toString();
+    }
+
+    private String generateDeleteSql(List<Serializable[]> rows) {
+        StringBuilder sb = new StringBuilder();
+        for (Serializable[] row : rows) {
+            sb.append("DELETE FROM TABLE WHERE VALS=")
+                    .append(formatRow(row)) // 使用自定义格式化
+                    .append("; ");
+        }
+        return sb.toString();
+    }
+
+    /**
+     * 核心辅助方法：将行数据格式化为可读字符串
+     * 重点解决 [B@xxxxx 乱码问题
+     */
+    private String formatRow(Serializable[] row) {
+        if (row == null) {
+            return "";
+        }
+        return Arrays.stream(row)
+                .map(this::convertVal)
+                .collect(Collectors.joining(", "));
+    }
+
+    private String convertVal(Serializable val) {
+        if (val == null) {
+            return "null";
+        }
+        // 如果是字节数组 (VARCHAR/TEXT)，转为 String
+        if (val instanceof byte[]) {
+            return "'" + new String((byte[]) val) + "'";
+        }
+        // 如果是空数组（有些空字符串会变为空字节数组）
+        if (val instanceof byte[] && ((byte[]) val).length == 0) {
+            return "''";
+        }
+        // 其他类型 (Long, Integer 等) 直接转 String
+        return String.valueOf(val);
+    }
+}
+
+
+========== FILE: ./src/main/java/com/moonsail/sync/config/TmqProperties.java ==========
+
+package com.moonsail.sync.config;
+
+import lombok.Data;
+import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.stereotype.Component;
+
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * @program: data-sync-ship
+ * @description: TMQ多数据源配置类
+ * @author: 席璐伟
+ * @create: 2025-12-12 17:05
+ **/
+@ConfigurationProperties(prefix = "spring.tdengine.tmq")
+@Component
+@Data
+public class TmqProperties {
+    // 多数据源配置列表
+    private List<TmqSource> sources = new ArrayList<>();
+
+    // 全局消费线程配置
+    private int processorNum = 2;
+    private int ratePerProcessor = 1000;
+    private int pollSleep = 100;
+
+    // TMQ基础配置
+    private boolean enableAutoCommit = true;
+    private boolean msgWithTableName = true;
+    private int autoCommitInterval = 1000;
+
+    /**
+     * 单个TMQ数据源配置
+     */
+    @Data
+    public static class TmqSource {
+        // 连接信息
+        private String host;
+        private String port;
+        private String username;
+        private String password;
+        private String type; // ws 或 jni
+
+        // Topic列表
+        private List<String> topics = new ArrayList<>();
+
+        // 消费组ID
+        private String groupId;
+
+        // 数据源名称（可选，用于日志标识）
+        private String name;
+    }
+
+}
+
+
+
+========== FILE: ./src/main/java/com/moonsail/sync/deserializer/TmqDataDeserializer.java ==========
+
+package com.moonsail.sync.deserializer;
+
+import cn.hutool.json.JSONObject;
+import com.taosdata.jdbc.tmq.Deserializer;
+import com.taosdata.jdbc.tmq.DeserializerException;
+import lombok.extern.slf4j.Slf4j;
+
+import java.nio.charset.StandardCharsets;
+import java.sql.ResultSet;
+import java.sql.ResultSetMetaData;
+import java.sql.SQLException;
+import java.sql.Types;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
+import java.util.Map;
+
+/**
+ * @program: data-sync-ship
+ * @description: TMQ消息反序列化器：将ResultSet转为JSONObject
+ * @author: 席璐伟
+ * @create: 2025-12-12 16:35
+ **/
+@Slf4j
+public class TmqDataDeserializer implements Deserializer<JSONObject> {
+
+
+    @Override
+    public void configure(Map<?, ?> configs) {
+        Deserializer.super.configure(configs);
+    }
+
+    @Override
+    public JSONObject deserialize(ResultSet resultSet, String s, String s1) throws DeserializerException {
+        JSONObject jsonObject = new JSONObject();
+        try {
+            ResultSetMetaData metaData = resultSet.getMetaData();
+            int columnCount = metaData.getColumnCount();
+
+            for (int i = 1; i <= columnCount; i++) {
+                String columnName = metaData.getColumnName(i); // 字段名
+                int columnType = metaData.getColumnType(i);    // 字段类型
+                String columnTypeName = metaData.getColumnTypeName(i); // TDengine类型名
+                Object value = resultSet.getObject(i);         // 原始值
+
+                // ========== 核心修复：类型转换 ==========
+                if (value == null) {
+                    jsonObject.put(columnName, null);
+                    continue;
+                }
+
+                // 1. TIMESTAMP类型：时间戳（毫秒）→ 可读时间字符串
+                if (columnType == Types.TIMESTAMP || "TIMESTAMP".equalsIgnoreCase(columnTypeName)) {
+                    if (value instanceof Long) {
+                        // 转换为东八区可读时间
+                        LocalDateTime dateTime = LocalDateTime.ofInstant(
+                                Instant.ofEpochMilli((Long) value),
+                                ZoneId.of("Asia/Shanghai")
+                        );
+                        jsonObject.put(columnName, dateTime.toString());
+                        // 可选：同时保留原始时间戳
+                        // jsonObject.put(columnName + "_timestamp", value);
+                    } else {
+                        jsonObject.put(columnName, value.toString());
+                    }
+                }
+                // 2. VARCHAR/NCHAR/TEXT类型：byte[] → UTF-8字符串
+                else if (
+                    // SQL标准类型：VARCHAR/NCHAR/TEXT(CLOB)
+                        columnType == Types.VARCHAR || columnType == Types.NCHAR || columnType == Types.CLOB
+                                // TDengine自定义类型名：兼容VARCHAR/NCHAR/TEXT
+                                || "VARCHAR".equalsIgnoreCase(columnTypeName)
+                                || "NCHAR".equalsIgnoreCase(columnTypeName)
+                                || "TEXT".equalsIgnoreCase(columnTypeName)
+                ) {
+                    if (value instanceof byte[]) {
+                        String strValue = new String((byte[]) value, StandardCharsets.UTF_8);
+                        jsonObject.put(columnName, strValue);
+                    } else {
+                        jsonObject.put(columnName, value.toString());
+                    }
+                }
+                // 3. 其他类型：直接保留原值
+                else {
+                    jsonObject.put(columnName, value);
+                }
+            }
+        } catch (SQLException e) {
+            log.error("反序列化TMQ消息失败", e);
+            throw new DeserializerException("反序列化失败", e);
+        }
+        return jsonObject;
+    }
+
+    @Override
+    public void close() {
+        Deserializer.super.close();
+    }
+}
+
+
+
+========== FILE: ./src/main/java/com/moonsail/sync/service/TmqConsumerService.java ==========
+
+package com.moonsail.sync.service;
+
+import cn.hutool.json.JSONObject;
+import com.google.common.util.concurrent.RateLimiter;
+import com.google.common.util.concurrent.ThreadFactoryBuilder;
+import com.moonsail.sync.config.TmqProperties;
+import com.taosdata.jdbc.tmq.ConsumerRecord;
+import com.taosdata.jdbc.tmq.ConsumerRecords;
+import com.taosdata.jdbc.tmq.TMQConstants;
+import com.taosdata.jdbc.tmq.TaosConsumer;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.SmartLifecycle;
+import org.springframework.stereotype.Service;
+import org.springframework.util.StringUtils;
+
+import java.sql.SQLException;
+import java.time.Duration;
+import java.time.LocalDateTime;
+import java.util.Collections;
+import java.util.List;
+import java.util.Properties;
+import java.util.concurrent.*;
+
+/**
+ * @program: data-sync-ship
+ * @description: TDengine TMQ核心消费服务 - 使用自定义线程池优化
+ * @author: 席璐伟
+ * @create: 2025-12-15 10:46
+ **/
+@Slf4j
+@Service
+public class TmqConsumerService implements SmartLifecycle {
+
+    // 序列化器
+    private static final String DESERIALIZER_CLASS = "com.moonsail.sync.deserializer.TmqDataDeserializer";
+
+    @Autowired
+    private TmqProperties tmqProperties;
+
+    // 存储所有TaosConsumer实例
+    private final List<TaosConsumer<JSONObject>> consumerInstances = new CopyOnWriteArrayList<>();
+
+    // ========== 线程池 ==========
+    // 主消费线程池：用于运行每个topic的消费循环
+    private ExecutorService consumerExecutor;
+    // 消息处理线程池：用于并发处理消费到的消息（所有topic共享）
+    private ExecutorService messageProcessExecutor;
+
+    private volatile boolean isRunning = false;
+
+    @Override
+    public void start() {
+        log.info("========== 开始启动TMQ消费服务 ==========");
+
+        if (tmqProperties.getSources().isEmpty()) {
+            log.warn("未配置任何TMQ数据源，消费服务未启动");
+            return;
+        }
+
+        // 初始化线程池
+        initThreadPools();
+
+        //在提交任务前设置为 true(防止第一个消费者启动失败)
+        isRunning = true;
+
+        int totalConsumers = 0;
+
+        // 遍历每个数据源
+        for (TmqProperties.TmqSource source : tmqProperties.getSources()) {
+            // 数据源名称
+            String sourceName = StringUtils.hasText(source.getName())
+                    ? source.getName()
+                    : String.format("%s:%s", source.getHost(), source.getPort());
+
+            log.info("正在启动数据源[{}]的消费者，Topic数量: {}", sourceName, source.getTopics().size());
+
+            // 为当前数据源构建配置
+            Properties prop = buildProperties(source);
+
+            // 遍历该数据源下的每个Topic
+            for (String topic : source.getTopics()) {
+                try {
+                    // 创建消费者
+                    TaosConsumer<JSONObject> consumer = new TaosConsumer<>(prop);
+                    consumer.subscribe(Collections.singletonList(topic));
+                    consumerInstances.add(consumer);
+
+                    // 初始化消费参数
+                    Semaphore semaphore = new Semaphore(tmqProperties.getProcessorNum());
+                    int sleepTime = tmqProperties.getPollSleep();
+                    int rate = tmqProperties.getRatePerProcessor();
+
+                    // 使用线程池提交消费任务
+                    consumerExecutor.submit(() ->
+                            consumerRun(sourceName, topic, consumer, semaphore, sleepTime, rate)
+                    );
+
+                    totalConsumers++;
+                    log.info("数据源[{}] Topic[{}] 消费者启动成功", sourceName, topic);
+
+                } catch (SQLException e) {
+                    log.error("数据源[{}] Topic[{}] 消费者初始化失败", sourceName, topic, e);
+                }
+            }
+        }
+
+        isRunning = true;
+        log.info("========== TMQ消费服务启动完成，共启动{}个数据源，{}个消费者 ==========",
+                tmqProperties.getSources().size(), totalConsumers);
+    }
+
+    /**
+     * 初始化线程池
+     */
+    private void initThreadPools() {
+        // 计算总的topic数量
+        int totalTopics = tmqProperties.getSources().stream()
+                .mapToInt(source -> source.getTopics().size())
+                .sum();
+
+        // 1. 主消费线程池：固定大小，每个topic一个线程
+        ThreadFactory consumerThreadFactory = new ThreadFactoryBuilder()
+                .setNameFormat("TMQ-Consumer-%d")
+                .setDaemon(false)
+                .build();
+
+        consumerExecutor = new ThreadPoolExecutor(
+                totalTopics,                    // 核心线程数 = topic数量
+                totalTopics,                    // 最大线程数 = topic数量
+                0L,                             // 空闲线程存活时间
+                TimeUnit.MILLISECONDS,
+                new LinkedBlockingQueue<>(10),  // 队列容量
+                consumerThreadFactory,
+                new ThreadPoolExecutor.CallerRunsPolicy() // 拒绝策略
+        );
+
+        log.info("主消费线程池初始化完成，线程数: {}", totalTopics);
+
+        // 2. 消息处理线程池：所有topic共享
+        int processorThreads = tmqProperties.getProcessorNum() * 2; // 可根据实际情况调整
+
+        ThreadFactory processorThreadFactory = new ThreadFactoryBuilder()
+                .setNameFormat("TMQ-Processor-%d")
+                .setDaemon(false)
+                .build();
+
+        messageProcessExecutor = new ThreadPoolExecutor(
+                processorThreads,               // 核心线程数
+                processorThreads * 2,           // 最大线程数
+                60L,                            // 空闲线程存活时间
+                TimeUnit.SECONDS,
+                new LinkedBlockingQueue<>(1000), // 队列容量
+                processorThreadFactory,
+                new ThreadPoolExecutor.CallerRunsPolicy()
+        );
+
+        log.info("消息处理线程池初始化完成，核心线程数: {}, 最大线程数: {}",
+                processorThreads, processorThreads * 2);
+    }
+
+    /**
+     * 单个Topic的核心消费逻辑
+     */
+    private void consumerRun(String sourceName, String topic, TaosConsumer<JSONObject> consumer,
+                             Semaphore semaphore, int sleepTime, int rate) {
+        String threadName = String.format("[数据源:%s][Topic:%s]", sourceName, topic);
+        log.info("{} 消费线程启动", threadName);
+
+        try {
+            while (!Thread.interrupted() && isRunning) {
+                try {
+                    if (semaphore.tryAcquire()) {
+                        ConsumerRecords<JSONObject> records = consumer.poll(Duration.ofMillis(sleepTime));
+
+                        // 使用共享的消息处理线程池
+                        messageProcessExecutor.submit(() -> {
+                            RateLimiter limiter = RateLimiter.create(rate);
+                            try {
+                                for (ConsumerRecord<JSONObject> record : records) {
+                                    limiter.acquire();
+                                    log.info("{} [{}] Thread:{} -> 消费到消息：{}",
+                                            threadName, LocalDateTime.now(),
+                                            Thread.currentThread().getName(),
+                                            record.value());
+                                }
+                            } catch (Exception e) {
+                                log.error("{} 处理消息异常", threadName, e);
+                            } finally {
+                                semaphore.release();
+                            }
+                        });
+                    }
+                } catch (SQLException e) {
+                    // 检查是否是应用关闭导致的
+                    if (!isRunning || Thread.interrupted()) {
+                        log.info("{} 应用正在关闭，消费线程正常退出", threadName);
+                        break;
+                    }
+
+                    // 运行时的真实错误
+                    log.error("{} 拉取消息异常", threadName, e);
+
+                    // 等待后重试
+                    try {
+                        Thread.sleep(1000);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        log.info("{} 消费线程被中断", threadName);
+                        break;
+                    }
+                }
+            }
+        } finally {
+            log.info("{} 消费线程已完全退出", threadName);
+        }
+    }
+
+    @Override
+    public void stop() {
+        log.info("========== 开始停止所有Topic消费者 ==========");
+        isRunning = false;
+
+        // 等待一小段时间，让消费循环自然退出
+        try {
+            Thread.sleep(200);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+
+        // 1. 关闭主消费线程池
+        shutdownExecutor(consumerExecutor, "主消费线程池", 10);
+
+        // 2. 关闭消息处理线程池
+        shutdownExecutor(messageProcessExecutor, "消息处理线程池", 10);
+
+        // 3. 关闭所有消费者实例
+        for (TaosConsumer<JSONObject> consumer : consumerInstances) {
+            try {
+                consumer.close();
+                log.info("消费者实例关闭成功");
+            } catch (SQLException e) {
+                log.debug("消费者实例关闭时出现异常（可忽略）: {}", e.getMessage());
+            }
+        }
+
+        // 4. 清空缓存
+        consumerInstances.clear();
+
+        log.info("========== 所有Topic消费者已停止 ==========");
+    }
+
+    /**
+     * 优雅关闭线程池
+     */
+    private void shutdownExecutor(ExecutorService executor, String name, int timeoutSeconds) {
+        if (executor == null || executor.isShutdown()) {
+            return;
+        }
+
+        log.info("正在关闭{}...", name);
+
+        // 1. 停止接收新任务
+        executor.shutdown();
+
+        try {
+            // 2. 等待现有任务完成
+            if (!executor.awaitTermination(timeoutSeconds, TimeUnit.SECONDS)) {
+                log.warn("{} 未能在{}秒内完成，强制关闭", name, timeoutSeconds);
+
+                // 3. 强制关闭
+                List<Runnable> droppedTasks = executor.shutdownNow();
+                log.warn("{} 强制关闭，丢弃了{}个未执行的任务", name, droppedTasks.size());
+
+                // 4. 再次等待
+                if (!executor.awaitTermination(5, TimeUnit.SECONDS)) {
+                    log.error("{} 强制关闭后仍未完全停止", name);
+                }
+            } else {
+                log.info("{} 已正常关闭", name);
+            }
+        } catch (InterruptedException e) {
+            log.error("{} 关闭时被中断", name, e);
+            executor.shutdownNow();
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /**
+     * 为指定数据源构建TMQ配置
+     */
+    private Properties buildProperties(TmqProperties.TmqSource source) {
+        Properties prop = new Properties();
+
+        // 连接配置
+        prop.setProperty(TMQConstants.CONNECT_TYPE, source.getType());
+        prop.setProperty(TMQConstants.BOOTSTRAP_SERVERS, source.getHost() + ":" + source.getPort());
+        prop.setProperty(TMQConstants.CONNECT_USER, source.getUsername());
+        prop.setProperty(TMQConstants.CONNECT_PASS, source.getPassword());
+        prop.setProperty(TMQConstants.GROUP_ID, source.getGroupId());
+
+        // 全局配置
+        prop.setProperty(TMQConstants.MSG_WITH_TABLE_NAME, String.valueOf(tmqProperties.isMsgWithTableName()));
+        prop.setProperty(TMQConstants.ENABLE_AUTO_COMMIT, String.valueOf(tmqProperties.isEnableAutoCommit()));
+        prop.setProperty(TMQConstants.AUTO_COMMIT_INTERVAL, String.valueOf(tmqProperties.getAutoCommitInterval()));
+        prop.setProperty(TMQConstants.VALUE_DESERIALIZER_ENCODING, "UTF-8");
+        prop.setProperty(TMQConstants.VALUE_DESERIALIZER, DESERIALIZER_CLASS);
+
+        return prop;
+    }
+
+    @Override
+    public boolean isRunning() {
+        return isRunning;
+    }
+
+    @Override
+    public int getPhase() {
+        return 0;
+    }
+
+    @Override
+    public boolean isAutoStartup() {
+        return true;
+    }
+
+    @Override
+    public void stop(Runnable callback) {
+        stop();
+        callback.run();
+    }
+}

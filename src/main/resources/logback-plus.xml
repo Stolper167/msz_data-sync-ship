@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<configuration>
+    <!-- JSON格式控制台输出 -->
+    <appender name="console" class="ch.qos.logback.core.ConsoleAppender">
+        <encoder>
+            <pattern>{"time":"%d{yyyy-MM-dd HH:mm:ss.SSS}","level":"%level","thread":"%thread","logger":"%logger{36}","message":"%replace(%msg){'\"', '\\\\\"'}","exception":"%replace(%ex){'\"', '\\\\\"'}"}%n</pattern>
+            <charset>utf-8</charset>
+        </encoder>
+    </appender>
+
+    <!--系统操作日志 - 只保留stdout输出-->
+    <root level="info">
+        <appender-ref ref="console" />
+    </root>
+
+</configuration>

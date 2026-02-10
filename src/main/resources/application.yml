@@ -1,0 +1,152 @@
+server:
+  port: 8091
+  servlet:
+    context-path: /api
+spring:
+  application:
+    name: iot-platform
+  task:
+    scheduling:
+      pool:
+        size: 50
+  data:
+    redis:
+      host: ${REDIS_HOST:192.168.0.125}
+      port: ${REDIS_PORT:6379}
+      timeout: 10000
+      password: ${REDIS_PASSWORD:msz@123}
+      lettuce:
+        pool:
+          max-active: 100
+          max-wait: 3000
+          max-idle: 50
+          min-idle: 10
+      database: 8
+  datasource:
+    type: com.zaxxer.hikari.HikariDataSource
+    dynamic:
+      # 性能分析插件(有性能损耗 不建议生产环境使用)
+      p6spy: false
+      # 设置默认的数据源或者数据源组,默认值即为 master
+      primary: master
+      # 严格模式 匹配不到数据源则报错
+      strict: true
+      datasource:
+        # 主库数据源
+        master:
+          type: ${spring.datasource.type}
+          driverClassName: com.mysql.cj.jdbc.Driver
+          # jdbc 所有参数配置参考 https://lionli.blog.csdn.net/article/details/122018562
+          # rewriteBatchedStatements=true 批处理优化 大幅提升批量插入更新删除性能(对数据库有性能损耗 使用批量操作应考虑性能问题)
+          url: jdbc:mysql://${MYSQL_HOST:192.168.0.125}:${MYSQL_PORT:3306}/${MYSQL_DBNAME:iot-dev}?useUnicode=true&characterEncoding=utf8&zeroDateTimeBehavior=convertToNull&useSSL=true&serverTimezone=GMT%2B8&autoReconnect=true&rewriteBatchedStatements=true&allowPublicKeyRetrieval=true&nullCatalogMeansCurrent=true
+          username: ${MYSQL_USERNAME:root}
+          password: ${MYSQL_PWD:msz@123}
+        # tdengine
+        tdengine:
+          type: ${spring.datasource.type}
+          driverClassName: com.taosdata.jdbc.rs.RestfulDriver
+          url: jdbc:TAOS-RS://${TSDB_HOST:192.168.0.125}:${TSDB_PORT:6041}/${TSDB_DBNAME:iot_dev}?batchfetch=true
+          username: root
+          password: taosdata
+      hikari:
+        # 最大连接池数量
+        maxPoolSize: 50
+        # 最小空闲线程数量
+        minIdle: 20
+        # 配置获取连接等待超时的时间
+        connectionTimeout: 30000
+        # 校验超时时间
+        validationTimeout: 5000
+        # 空闲连接存活最大时间，默认10分钟
+        idleTimeout: 600000
+        # 此属性控制池中连接的最长生命周期，值0表示无限生命周期，默认30分钟
+        maxLifetime: 1800000
+        # 多久检查一次连接的活性
+        keepaliveTime: 30000
+  servlet:
+    multipart:
+      max-file-size: 10MB
+      max-request-size: 100MB
+  # TMQ 消费配置
+  tdengine:
+    tmq:
+      # 多数据源配置
+      # 默认为空数组，如果未配置环境变量则不启动任何消费者
+      sources: []
+      # ========== 全局消费配置 ==========
+      # 消息处理线程池配置
+      processor-num: ${TMQ_PROCESSOR_NUM:2}                # 处理线程池容量（信号量大小）
+      rate-per-processor: ${TMQ_RATE:1000}                 # 每个处理器限流速率（QPS）
+      poll-sleep: ${TMQ_POLL_SLEEP:100}                    # 拉取消息超时时间（ms）
+
+      # TMQ基础配置
+      enable-auto-commit: ${TMQ_AUTO_COMMIT:true}          # 是否自动提交offset
+      msg-with-table-name: ${TMQ_WITH_TABLE:true}          # 消息是否包含表名
+      auto-commit-interval: ${TMQ_COMMIT_INTERVAL:1000}    # 自动提交间隔（ms）
+springdoc:
+  api-docs:
+    # API文档的JSON格式可通过以下地址获取
+    path: /v3/api-docs
+    # 启用或禁用API文档
+    enabled: true
+  swagger-ui:
+    path: /swagger-ui.html
+    enabled: true
+# 日志配置
+logging:
+  config: classpath:logback-plus.xml
+#mybatis-plus配置控制台打印完整带参数SQL语句
+mybatis-plus:
+  # 搜索指定包别名
+  typeAliasesPackage: com.moonsail.**.entity
+  # 配置mybatis数据库相关配置
+  configuration:
+   # 当查询数据为空时字段返回为null，不加这个查询数据为空时，字段将被隐藏
+    call-setters-on-nulls: true
+    # 这个配置会将执行的sql打印出来，在开发或测试的时候可以用
+#    log-impl: org.apache.ibatis.logging.stdout.StdOutImpl
+    map-underscore-to-camel-case: true
+    use-constructor-properties: false # 关键：禁用构造函数注入
+    jdbc-type-for-null: NULL
+  mapper-locations: classpath*:mapper/**/*.xml
+  global-config:
+    # 是否打印 Logo banner
+    banner: false
+    db-config:
+      # 主键类型
+      # AUTO 自增 NONE 空 INPUT 用户输入 ASSIGN_ID 雪花 ASSIGN_UUID 唯一 UUID
+      id-type: ASSIGN_ID
+      # 逻辑删除的字段名
+      logic-delete-field: is_deleted
+      # 逻辑删除全局值（1表示已删除，这也是Mybatis Plus的默认配置）
+      logic-delete-value: 1
+      # 逻辑未删除全局值（0表示未删除，这也是Mybatis Plus的默认配置）
+      logic-not-delete-value: 0
+jwt:
+  secret: msz@123
+aes:
+  secret: 731C5721E16848FB
+  iv: E3BBE7E3BA84431A
+# MQTT配置
+mqtt:
+  broker: ${MQTT_BROKER:tcp://192.168.0.125:1883}
+  client-id: ${MQTT_CLIENT_ID:iot-platform}
+  username: ${MQTT_USERNAME:moonsail}
+  password: ${MQTT_PASSWORD:Msz123456!@}
+  consumer:
+    connection-timeout: 15000  # 连接超时时间(ms)
+    keep-alive-interval: 30    # 心跳间隔(s)
+    max-reconnect-delay: 10000 # 最大重连延迟(ms)
+    qos: 1                     # 默认QoS级别
+    share-group-prefix: ${MQTT_SHARE_GROUP_PREFIX:group_} # 共享订阅组名前缀
+custom:
+  shipCode: ${SHIP_CODE:tansz3}
+file:
+  sync:
+    api:
+      url: ${RCLONE_URL:http://192.168.0.125:5572}/sync/copy
+      username: admin
+      password: moonsail
+    source: ${SYNC_FILE_SRC:localminio:/agentfile}
+    destination:
+      - ${SYNC_FILE_DEST:remoteminio:/agentfile}/${custom.shipCode}
